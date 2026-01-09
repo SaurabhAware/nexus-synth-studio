@@ -68,12 +68,17 @@ def init_db():
         from_column VARCHAR,
         to_table VARCHAR,
         to_column VARCHAR,
-        cardinality VARCHAR DEFAULT '1:N',
-        is_optional BOOLEAN DEFAULT TRUE,
         FOREIGN KEY (project_id) REFERENCES projects(id)
     )
     """)
     
+    # Migration: Ensure cardinality and is_optional exist
+    try:
+        conn.execute("ALTER TABLE relations ADD COLUMN IF NOT EXISTS cardinality VARCHAR DEFAULT '1:N'")
+        conn.execute("ALTER TABLE relations ADD COLUMN IF NOT EXISTS is_optional BOOLEAN DEFAULT TRUE")
+    except:
+        pass
+        
     conn.close()
 
 def get_db_connection():

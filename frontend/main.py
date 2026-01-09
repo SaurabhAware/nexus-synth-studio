@@ -157,7 +157,7 @@ def project_view():
                 with ui.card().classes('flex-grow p-4'):
                     ui.label('Data Profiler (Selection)').classes('font-bold border-b pb-2 mb-2')
                     table_names = [t['name'] for t in state["project_data"]["tables"]]
-                    ui.select(table_names, label='View Stats for Table').bind_value(state, 'selected_table_index', 
+                    ui.select(table_names, label='View Stats for Table', on_change=project_view.refresh).bind_value(state, 'selected_table_index', 
                                                                                   forward=lambda v: table_names.index(v) if v in table_names else 0).classes('w-64 mb-4')
                     
                     selected_table = state["project_data"]["tables"][state["selected_table_index"]]

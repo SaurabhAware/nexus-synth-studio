@@ -16,6 +16,11 @@ from app.engine.multi_table_synthesizer import generate_multi_table_data
 from app.engine.graph_builder import build_schema_graph, get_topological_sort
 from app.engine.relational_planner import RelationalPlanner
 import pandas as pd
+import numpy as np
+
+def safe_df_to_dict(df):
+    """Replaces NaN/Inf with None so it's JSON compliant."""
+    return df.replace({np.nan: None, np.inf: None, -np.inf: None}).to_dict('records')
 
 app = FastAPI(title="Nexus Synth Studio API")
 
@@ -118,6 +123,7 @@ async def upload_ddl_api(file: UploadFile = File(...), dialect: str = "postgres"
                 """, (str(uuid.uuid4()), table_id, col["name"], col["type"], is_pk, col["is_nullable"]))
             
             for fk in table["foreign_keys"]:
+                print(f"DEBUG: Found FK in {table['table_name']}: {fk}")
                 for i, from_col in enumerate(fk["columns"]):
                     to_col = fk["ref_columns"][i]
                     # Detect optionality from column nullability
@@ -138,21 +144,21 @@ async def upload_ddl_api(file: UploadFile = File(...), dialect: str = "postgres"
 async def get_project(project_id: str):
     conn = get_db_connection()
     try:
-        project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).df().to_dict('records')[0]
-        tables = conn.execute("SELECT * FROM tables WHERE project_id = ?", (project_id,)).df().to_dict('records')
+        project = safe_df_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).df())[0]
+        tables = safe_df_to_dict(conn.execute("SELECT * FROM tables WHERE project_id = ?", (project_id,)).df())
         
         for table in tables:
             table_id = table['id']
             # Get columns joined with profiles if they exist
-            cols = conn.execute("""
+            cols = safe_df_to_dict(conn.execute("""
                 SELECT c.*, p.null_count, p.min_val, p.max_val, p.cardinality 
                 FROM columns c
                 LEFT JOIN column_profiles p ON c.id = p.column_id
                 WHERE c.table_id = ?
-            """, (table_id,)).df().to_dict('records')
+            """, (table_id,)).df())
             table['columns'] = cols
             
-        relations = conn.execute("SELECT * FROM relations WHERE project_id = ?", (project_id,)).df().to_dict('records')
+        relations = safe_df_to_dict(conn.execute("SELECT * FROM relations WHERE project_id = ?", (project_id,)).df())
         
         return {
             "project": project,
@@ -261,8 +267,8 @@ async def generate_dispatch(project_id: str, num_rows: int = 100, seed: int = 42
 async def get_project_plan(project_id: str, base_rows: int = 100):
     conn = get_db_connection()
     try:
-        tables = conn.execute("SELECT * FROM tables WHERE project_id = ?", (project_id,)).df().to_dict('records')
-        relations = conn.execute("SELECT * FROM relations WHERE project_id = ?", (project_id,)).df().to_dict('records')
+        tables = safe_df_to_dict(conn.execute("SELECT * FROM tables WHERE project_id = ?", (project_id,)).df())
+        relations = safe_df_to_dict(conn.execute("SELECT * FROM relations WHERE project_id = ?", (project_id,)).df())
         
         if not tables:
             raise HTTPException(status_code=404, detail="Project not found")
