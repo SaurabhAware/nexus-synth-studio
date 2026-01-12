@@ -1,4 +1,5 @@
 import os
+import duckdb
 import shutil
 import uuid
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
@@ -230,7 +231,7 @@ async def add_relation(project_id: str, from_table: str, from_col: str, to_table
     finally:
         conn.close()
 
-async def run_generation_task(task_id: str, project_id: str, num_rows: int, seed: int, output_format: str):
+def run_generation_task(task_id: str, project_id: str, num_rows: int, seed: int, output_format: str):
     start_time = time.time()
     tasks[task_id] = {"status": "running", "progress": 0, "logs": [f"Starting generation for project {project_id}..."], "file_path": None}
     try:
@@ -361,9 +362,11 @@ async def run_generation_task(task_id: str, project_id: str, num_rows: int, seed
         traceback.print_exc()
 
 @app.get("/generate/{project_id}")
-async def generate_dispatch(project_id: str, background_tasks: BackgroundTasks, num_rows: int = 100, seed: int = 42, format: str = "csv"):
+async def generate_dispatch(project_id: str, background_tasks: BackgroundTasks, num_rows: float = 100, seed: int = 42, format: str = "csv"):
     task_id = str(uuid.uuid4())
-    background_tasks.add_task(run_generation_task, task_id, project_id, num_rows, seed, format)
+    # Cast num_rows to int in case it came as a float string from JS
+    rows_int = int(num_rows)
+    background_tasks.add_task(run_generation_task, task_id, project_id, rows_int, seed, format)
     return {"task_id": task_id}
 
 @app.get("/task/{task_id}")

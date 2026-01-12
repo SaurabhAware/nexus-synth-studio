@@ -3,6 +3,12 @@ import random
 from faker import Faker
 from typing import List, Dict, Any
 
+def generate_pool(faker_func_name: str, size: int, seed: int) -> List[Any]:
+    fake = Faker()
+    fake.seed_instance(seed)
+    func = getattr(fake, faker_func_name)
+    return [func() for _ in range(size)]
+
 def generate_mock_from_schema(
     tables: List[Dict[str, Any]], 
     relations: List[Dict[str, Any]], 
@@ -13,19 +19,19 @@ def generate_mock_from_schema(
     row_counts: Dict[str, int] = None
 ):
     """
-    Generates mock data directly into a DuckDB connection.
-    Guarantees stability at millions of rows by avoiding Pandas/RAM bottlenecks.
+    TURBO DATA ENGINE v2
+    - Micro-chunking (100k batches)
+    - Vectorized SQL generation (Zero Python loops for rows)
+    - Optimized Semantic Pooling
     """
-    fake = Faker()
-    fake.seed_instance(seed)
     random.seed(seed)
-    
     generation_order = order if order else sorted(list(set(t['table_name'] for t in tables)))
     
     for table_name in generation_order:
         table_cols = [c for c in tables if c['table_name'] == table_name]
+        rows_to_gen = row_counts.get(table_name, num_rows) if row_counts else num_rows
         
-        # 1. Map DDL types to DuckDB types (Simplistic mapping)
+        # 1. Create table
         col_defs = []
         for col in table_cols:
             c_type = col['data_type'].upper()
@@ -36,69 +42,54 @@ def generate_mock_from_schema(
             else: dtype = "VARCHAR"
             col_defs.append(f'"{col["column_name"]}" {dtype}')
         
-        conn.execute(f"DROP TABLE IF EXISTS {table_name}")
         conn.execute(f"CREATE TABLE {table_name} ({', '.join(col_defs)})")
-        
-        rows_to_gen = row_counts.get(table_name, num_rows) if row_counts else num_rows
-        
-        # 2. Chunked Generation Logic
-        CHUNK_SIZE = 20000
-        for chunk_start in range(0, rows_to_gen, CHUNK_SIZE):
-            chunk_end = min(chunk_start + CHUNK_SIZE, rows_to_gen)
-            current_chunk_size = chunk_end - chunk_start
-            
-            # Pre-fetch FK samples for this chunk to avoid row-by-row queries
-            fk_samples = {}
-            for col in table_cols:
-                fk_rel = next((r for r in relations if r['from_table'] == table_name and r['from_column'] == col['column_name']), None)
-                if fk_rel:
-                    parent_table = fk_rel['to_table']
-                    parent_col = fk_rel['to_column']
-                    # Sample some IDs from parent. Sample count >= chunk size for diversity.
-                    try:
-                        sample_count = max(100, current_chunk_size)
-                        res = conn.execute(f'SELECT "{parent_col}" FROM {parent_table} USING SAMPLE {sample_count}').fetchall()
-                        fk_samples[col['column_name']] = [r[0] for r in res]
-                    except:
-                        fk_samples[col['column_name']] = [1] # Fallback if parent empty
 
-            chunk_data = []
-            for i in range(chunk_start, chunk_end):
-                row = []
-                for col in table_cols:
-                    col_name = col['column_name']
-                    col_type = col['data_type'].upper()
-                    is_pk = col['is_primary_key']
+        # 2. Setup semantic pools
+        sql_cols = []
+        for col in table_cols:
+            col_name = col['column_name']
+            c_type = col['data_type'].upper()
+            is_pk = col['is_primary_key']
+            fk_rel = next((r for r in relations if r['from_table'] == table_name and r['from_column'] == col_name), None)
+
+            if fk_rel:
+                parent_table = fk_rel['to_table']
+                parent_col = fk_rel['to_column']
+                # Subquery approach for FK (DuckDB is quite fast at this if tables are small, 
+                # but for 20M rows we might need to be careful)
+                sql_cols.append(f'(SELECT "{parent_col}" FROM {parent_table} USING SAMPLE 1000 ORDER BY random() LIMIT 1)')
+            elif is_pk:
+                sql_cols.append(f"i + 1 + {{offset}}" if "INT" in c_type else "uuid()")
+            else:
+                faker_type = None
+                upper_name = col_name.upper()
+                if "NAME" in upper_name: faker_type = "name"
+                elif "EMAIL" in upper_name: faker_type = "email"
+                elif "PHONE" in upper_name: faker_type = "phone_number"
+                elif "ADDRESS" in upper_name: faker_type = "address"
+                
+                if faker_type:
+                    pool_table = f"pool_{table_name}_{col_name}"
+                    pool_size = 20000 # Sufficient for variety
+                    vals = generate_pool(faker_type, pool_size, seed + hash(col_name))
                     
-                    # FK Logic
-                    if col_name in fk_samples:
-                        is_nullable = col.get('is_nullable', True)
-                        if is_nullable and random.random() < 0.1:
-                            val = None
-                        else:
-                            val = random.choice(fk_samples[col_name])
+                    conn.execute(f"CREATE TEMP TABLE {pool_table} (id INTEGER, val VARCHAR)")
+                    # Ingest pool without giant string concatenation
+                    conn.executemany(f"INSERT INTO {pool_table} VALUES (?, ?)", list(enumerate(vals)))
                     
-                    # PK Logic
-                    elif is_pk:
-                        val = i + 1 if "INT" in col_type else str(fake.uuid4())
-                    
-                    # General Data Logic
-                    else:
-                        if "INT" in col_type: val = random.randint(0, 1000000)
-                        elif "BOOL" in col_type: val = random.choice([True, False])
-                        elif "DATE" in col_type: val = fake.date_this_decade()
-                        elif "VARCHAR" in col_type or "TEXT" in col_type:
-                            if "NAME" in col_name.upper(): val = fake.name()
-                            elif "EMAIL" in col_name.upper(): val = fake.email()
-                            elif "PHONE" in col_name.upper(): val = fake.phone_number()
-                            else: val = fake.word()
-                        else: val = fake.word()
-                    
-                    row.append(val)
-                chunk_data.append(tuple(row))
-            
-            # Fast batch insert
-            placeholders = ', '.join(['?'] * len(table_cols))
-            conn.executemany(f"INSERT INTO {table_name} VALUES ({placeholders})", chunk_data)
+                    sql_cols.append(f'(SELECT val FROM {pool_table} WHERE id = CAST(random() * {pool_size-1} AS INT))')
+                else:
+                    if "INT" in c_type: sql_cols.append("CAST(random() * 1000000 AS BIGINT)")
+                    elif "BOOL" in c_type: sql_cols.append("random() > 0.5")
+                    elif "DATE" in c_type: sql_cols.append("CURRENT_DATE - CAST(random() * 3650 AS INT)")
+                    else: sql_cols.append("'val_' || CAST(random() * 1000 AS INT)")
+
+        # 3. Chunked Execution
+        CHUNK_SIZE = 100000
+        for chunk_offset in range(0, rows_to_gen, CHUNK_SIZE):
+            count = min(CHUNK_SIZE, rows_to_gen - chunk_offset)
+            # We format the string to inject the correct offset for numerical PKs
+            current_cols = [c.format(offset=chunk_offset) for c in sql_cols]
+            conn.execute(f"INSERT INTO {table_name} SELECT {', '.join(current_cols)} FROM range({count}) t(i)")
 
     return generation_order

@@ -228,22 +228,26 @@ async def main_page():
         generate_view.refresh()
         
         try:
-            # For 2M rows, the dispatch (BackgroundTasks setup) might take a few seconds
-            # so we increase the initial timeout.
             async with httpx.AsyncClient(timeout=60.0) as client:
                 params = {
-                    "num_rows": local_state["num_rows"],
-                    "seed": local_state["seed"],
+                    "num_rows": int(local_state["num_rows"]),
+                    "seed": int(local_state["seed"]),
                     "format": local_state["output_format"]
                 }
                 resp = await client.get(f"{BACKEND_URL}/generate/{local_state['project_id']}", params=params)
+                if resp.status_code == 422:
+                    local_state["task_status"] = "failed"
+                    local_state["task_logs"].append(f"Validation Error (422): Check row counts and types.")
+                    generate_view.refresh()
+                    return
+                
                 data = resp.json()
                 local_state["task_id"] = data["task_id"]
                 asyncio.create_task(poll_task())
         except Exception as e:
             local_state["task_status"] = "failed"
             local_state["task_logs"].append(f"Connection Error: {str(e)}")
-            local_state["task_logs"].append("Tip: For millions of rows, ensure server has enough RAM.")
+            local_state["task_logs"].append("Tip: Ensure the backend server is running and reachable.")
             generate_view.refresh()
 
     @ui.refreshable
