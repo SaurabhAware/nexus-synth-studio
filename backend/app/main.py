@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 import zipfile
 import io
+import time
 
 from app.engine.profiler import get_csv_stats
 from app.engine.synthesizer import generate_synthetic_data
@@ -21,6 +22,9 @@ import numpy as np
 def safe_df_to_dict(df):
     """Replaces NaN/Inf with None so it's JSON compliant."""
     return df.replace({np.nan: None, np.inf: None, -np.inf: None}).to_dict('records')
+
+# Task tracking
+tasks = {} # task_id -> { status: 'running'|'done'|'failed', progress: 0-100, logs: [], file_path: str }
 
 app = FastAPI(title="Nexus Synth Studio API")
 
@@ -226,42 +230,153 @@ async def add_relation(project_id: str, from_table: str, from_col: str, to_table
     finally:
         conn.close()
 
-@app.get("/generate/{project_id}")
-async def generate_dispatch(project_id: str, num_rows: int = 100, seed: int = 42):
-    conn = get_db_connection()
-    project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).df().to_dict('records')[0]
-    tables = conn.execute("SELECT * FROM tables WHERE project_id = ?", (project_id,)).df().to_dict('records')
-    relations = conn.execute("SELECT * FROM relations WHERE project_id = ?", (project_id,)).df().to_dict('records')
-    conn.close()
-    
-    if project['source_type'] == 'CSV':
-        if len(tables) == 1:
-            # Single Table CSV
-            table = tables[0]
-            output_filename = f"synthetic_{project_id}.csv"
-            output_path = os.path.join(EXPORT_DIR, output_filename)
-            generate_synthetic_data(table['file_path'], output_path, num_rows, seed=seed)
-            return FileResponse(output_path, filename=f"synthetic_{table['name']}.csv")
+async def run_generation_task(task_id: str, project_id: str, num_rows: int, seed: int, output_format: str):
+    start_time = time.time()
+    tasks[task_id] = {"status": "running", "progress": 0, "logs": [f"Starting generation for project {project_id}..."], "file_path": None}
+    try:
+        tasks[task_id]["logs"].append(f"Initialization: Fetching metadata and planning...")
+        conn = get_db_connection()
+        project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).df().to_dict('records')[0]
+        tables = conn.execute("SELECT * FROM tables WHERE project_id = ?", (project_id,)).df().to_dict('records')
+        relations = conn.execute("SELECT * FROM relations WHERE project_id = ?", (project_id,)).df().to_dict('records')
+        conn.close()
+
+        tasks[task_id]["logs"].append(f"Source type: {project['source_type']}")
+        tasks[task_id]["progress"] = 10
+
+        if project['source_type'] == 'CSV':
+            if len(tables) == 1:
+                tasks[task_id]["logs"].append(f"Single-table CSV synthesis target: {num_rows} rows.")
+                table = tables[0]
+                ext = ".csv" if output_format == "csv" else ".parquet"
+                output_filename = f"synth_{task_id}{ext}"
+                output_path = os.path.join(EXPORT_DIR, output_filename)
+                
+                tasks[task_id]["logs"].append("Fitting model and sampling data (GaussianCopula)...")
+                temp_csv = os.path.join(EXPORT_DIR, f"temp_{task_id}.csv")
+                generate_synthetic_data(table['file_path'], temp_csv, num_rows, seed=seed)
+                
+                if output_format == "parquet":
+                    tasks[task_id]["logs"].append("Converting result to Parquet via DuckDB Streaming...")
+                    duckdb.execute(f"COPY (SELECT * FROM read_csv_auto('{temp_csv}')) TO '{output_path}' (FORMAT PARQUET)")
+                    os.remove(temp_csv)
+                else:
+                    os.rename(temp_csv, output_path)
+                
+                tasks[task_id]["file_path"] = output_path
+                tasks[task_id]["status"] = "done"
+                tasks[task_id]["progress"] = 100
+                
+                duration = round(time.time() - start_time, 2)
+                tasks[task_id]["logs"].append(f"Generation successful in {duration}s. Output: {output_filename}")
+            else:
+                tasks[task_id]["logs"].append(f"Multi-table HMA synthesis target scale: {num_rows} base rows.")
+                tasks[task_id]["logs"].append("Loading source tables into memory...")
+                table_dict = {t['name']: pd.read_csv(t['file_path']) for t in tables}
+                
+                tasks[task_id]["logs"].append("Fitting HMA models (this may take time for large datasets)...")
+                synth_dict = generate_multi_table_data(table_dict, relations, num_rows, seed)
+                tasks[task_id]["progress"] = 80
+
+                tasks[task_id]["logs"].append("Packaging results into archive...")
+                output_filename = f"multi_synth_{task_id}.zip"
+                output_path = os.path.join(EXPORT_DIR, output_filename)
+                with zipfile.ZipFile(output_path, "w") as z:
+                    for t_name, df in synth_dict.items():
+                        if output_format == "parquet":
+                            buf = io.BytesIO()
+                            df.to_parquet(buf)
+                            z.writestr(f"{t_name}.parquet", buf.getvalue())
+                        else:
+                            z.writestr(f"{t_name}.csv", df.to_csv(index=False))
+                
+                tasks[task_id]["file_path"] = output_path
+                tasks[task_id]["status"] = "done"
+                tasks[task_id]["progress"] = 100
+                duration = round(time.time() - start_time, 2)
+                tasks[task_id]["logs"].append(f"Multi-table generation successful in {duration}s.")
+
         else:
-            # Multi-Table CSV (HMA)
-            table_dict = {t['name']: pd.read_csv(t['file_path']) for t in tables}
-            synth_dict = generate_multi_table_data(table_dict, relations, num_rows, seed)
+            tasks[task_id]["logs"].append(f"Schema-based mock generation starting for {num_rows} rows...")
+            conn = get_db_connection()
+            tables_data = conn.execute("""
+                SELECT t.name as table_name, c.name as column_name, c.data_type, c.is_pk as is_primary_key 
+                FROM tables t JOIN columns c ON t.id = c.table_id WHERE t.project_id = ?
+            """, (project_id,)).df().to_dict('records')
             
-            # ZIP multiple CSVs
-            zip_buffer = io.BytesIO()
-            with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED, False) as zip_file:
-                for t_name, df in synth_dict.items():
-                    zip_file.writestr(f"{t_name}_synthetic.csv", df.to_csv(index=False))
+            tables_metadata = conn.execute("SELECT * FROM tables WHERE project_id = ?", (project_id,)).df().to_dict('records')
+            planner = RelationalPlanner(tables_metadata, relations)
+            plan = planner.get_plan(num_rows)
+            conn.close()
+
+            tasks[task_id]["logs"].append("Generating relational data directly into DuckDB Sandbox...")
             
-            zip_buffer.seek(0)
-            return StreamingResponse(
-                zip_buffer,
-                media_type="application/x-zip-compressed",
-                headers={"Content-Disposition": f"attachment; filename=project_{project_id}_multi_synthetic.zip"}
+            # Create a localized sandbox for this task
+            sandbox_path = os.path.join(EXPORT_DIR, f"sandbox_{task_id}.db")
+            sandbox_conn = duckdb.connect(sandbox_path)
+            
+            table_names = generate_mock_from_schema(
+                tables_data, 
+                relations, 
+                num_rows, 
+                sandbox_conn,
+                seed,
+                order=plan['order'],
+                row_counts=plan['row_counts']
             )
-    else:
-        # DDL Project (Mock)
-        return await generate_from_schema(project_id, num_rows, seed)
+            tasks[task_id]["progress"] = 90
+
+            tasks[task_id]["logs"].append(f"Exporting {len(table_names)} tables from Sandbox to Archive...")
+            output_filename = f"mock_{task_id}.zip"
+            output_path = os.path.join(EXPORT_DIR, output_filename)
+            
+            with zipfile.ZipFile(output_path, "w") as z:
+                for t_name in table_names:
+                    # Use DuckDB to stream CSV/Parquet content via a temporary file (zero Pandas)
+                    ext = "csv" if output_format == "csv" else "parquet"
+                    tmp_file = os.path.join(EXPORT_DIR, f"temp_{t_name}_{task_id}.{ext}")
+                    
+                    if output_format == "csv":
+                        sandbox_conn.execute(f"COPY {t_name} TO '{tmp_file}' (FORMAT CSV, HEADER)")
+                    else:
+                        sandbox_conn.execute(f"COPY {t_name} TO '{tmp_file}' (FORMAT PARQUET)")
+                    
+                    z.write(tmp_file, f"{t_name}.{ext}")
+                    os.remove(tmp_file)
+            
+            sandbox_conn.close()
+            if os.path.exists(sandbox_path): os.remove(sandbox_path)
+            
+            tasks[task_id]["file_path"] = output_path
+            tasks[task_id]["status"] = "done"
+            tasks[task_id]["progress"] = 100
+            duration = round(time.time() - start_time, 2)
+            tasks[task_id]["logs"].append(f"Direct-to-Disk generation successful in {duration}s.")
+
+    except Exception as e:
+        tasks[task_id]["status"] = "failed"
+        tasks[task_id]["logs"].append(f"CRITICAL ERROR: {str(e)}")
+        # Log the full error to stdout for debugging
+        import traceback
+        traceback.print_exc()
+
+@app.get("/generate/{project_id}")
+async def generate_dispatch(project_id: str, background_tasks: BackgroundTasks, num_rows: int = 100, seed: int = 42, format: str = "csv"):
+    task_id = str(uuid.uuid4())
+    background_tasks.add_task(run_generation_task, task_id, project_id, num_rows, seed, format)
+    return {"task_id": task_id}
+
+@app.get("/task/{task_id}")
+async def get_task_status(task_id: str):
+    if task_id not in tasks:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return tasks[task_id]
+
+@app.get("/task/{task_id}/download")
+async def download_task_file(task_id: str):
+    if task_id not in tasks or tasks[task_id]["status"] != "done":
+        raise HTTPException(status_code=404, detail="File not ready or task failed")
+    return FileResponse(tasks[task_id]["file_path"], filename=os.path.basename(tasks[task_id]["file_path"]))
 
 @app.get("/project/{project_id}/plan")
 async def get_project_plan(project_id: str, base_rows: int = 100):

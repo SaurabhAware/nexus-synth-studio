@@ -10,3 +10,4 @@ faker
 sdv
 torch
 networkx
+pyarrow
