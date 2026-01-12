@@ -48,15 +48,27 @@ def parse_ddl(sql_text: str, dialect: str = "postgres") -> List[Dict[str, Any]]:
                                 
                     elif isinstance(part, exp.ForeignKey):
                         # Foreign key constraint
-                        cols = [c.name for c in part.expressions if isinstance(c, exp.Column)]
-                        ref_table = part.args.get("reference").this.name
-                        ref_cols = [c.name for c in part.args.get("reference").expressions if isinstance(c, exp.Column)]
-                        
-                        foreign_keys.append({
-                            "columns": cols,
-                            "ref_table": ref_table,
-                            "ref_columns": ref_cols
-                        })
+                        cols = [c.this if isinstance(c.this, str) else c.this.this for c in part.expressions if hasattr(c, 'this')]
+                        ref_obj = part.args.get("reference")
+                        if ref_obj:
+                            # In sqlglot, Reference.this is often a Schema object
+                            schema_obj = ref_obj.this
+                            if isinstance(schema_obj, exp.Schema):
+                                table_obj = schema_obj.this
+                                ref_table = table_obj.this.this if hasattr(table_obj.this, 'this') else table_obj.this
+                                ref_cols = [c.this if isinstance(c.this, str) else c.this.this for c in schema_obj.expressions if hasattr(c, 'this')]
+                            elif isinstance(schema_obj, exp.Table):
+                                ref_table = schema_obj.this.this if hasattr(schema_obj.this, 'this') else schema_obj.this
+                                ref_cols = [c.this if isinstance(c.this, str) else c.this.this for c in schema_obj.expressions if hasattr(c, 'this')]
+                            else:
+                                ref_table = schema_obj
+                                ref_cols = []
+                            
+                            foreign_keys.append({
+                                "columns": cols,
+                                "ref_table": str(ref_table),
+                                "ref_columns": ref_cols
+                            })
                 
                 tables.append({
                     "table_name": table_name,

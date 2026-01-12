@@ -226,7 +226,7 @@ async def add_relation(project_id: str, from_table: str, from_col: str, to_table
     finally:
         conn.close()
 
-@app.post("/generate/{project_id}")
+@app.get("/generate/{project_id}")
 async def generate_dispatch(project_id: str, num_rows: int = 100, seed: int = 42):
     conn = get_db_connection()
     project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).df().to_dict('records')[0]
@@ -241,7 +241,7 @@ async def generate_dispatch(project_id: str, num_rows: int = 100, seed: int = 42
             output_filename = f"synthetic_{project_id}.csv"
             output_path = os.path.join(EXPORT_DIR, output_filename)
             generate_synthetic_data(table['file_path'], output_path, num_rows, seed=seed)
-            return {"download_url": f"/download/{project_id}"}
+            return FileResponse(output_path, filename=f"synthetic_{table['name']}.csv")
         else:
             # Multi-Table CSV (HMA)
             table_dict = {t['name']: pd.read_csv(t['file_path']) for t in tables}
