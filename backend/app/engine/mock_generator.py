@@ -27,6 +27,9 @@ def generate_mock_from_schema(
     random.seed(seed)
     generation_order = order if order else sorted(list(set(t['table_name'] for t in tables)))
     
+    # Safety: Allow scalar subqueries to pick random row if they accidentally match multiple
+    conn.execute("SET scalar_subquery_error_on_multiple_rows=false")
+    
     for table_name in generation_order:
         table_cols = [c for c in tables if c['table_name'] == table_name]
         rows_to_gen = row_counts.get(table_name, num_rows) if row_counts else num_rows
@@ -77,9 +80,10 @@ def generate_mock_from_schema(
                     # Ingest pool without giant string concatenation
                     conn.executemany(f"INSERT INTO {pool_table} VALUES (?, ?)", list(enumerate(vals)))
                     
-                    sql_cols.append(f'(SELECT val FROM {pool_table} WHERE id = CAST(random() * {pool_size-1} AS INT))')
+                    sql_cols.append(f'(SELECT val FROM {pool_table} WHERE id = CAST(random() * {pool_size-1} AS INT) LIMIT 1)')
                 else:
                     if "INT" in c_type: sql_cols.append("CAST(random() * 1000000 AS BIGINT)")
+                    elif "FLOAT" in c_type or "DOUBLE" in c_type or "DECIMAL" in c_type: sql_cols.append("random() * 10000")
                     elif "BOOL" in c_type: sql_cols.append("random() > 0.5")
                     elif "DATE" in c_type: sql_cols.append("CURRENT_DATE - CAST(random() * 3650 AS INT)")
                     else: sql_cols.append("'val_' || CAST(random() * 1000 AS INT)")
